@@ -3,8 +3,15 @@
 C++20 with a few added words, for AI coding agents. Code compiles only if the
 compiler can prove its clauses and its memory safety. gcc then builds it.
 
-This is an early prototype. Safe code can use integers, bools and
-`std::vector` of integers; everything else is refused or goes in `unsafe { }`.
+Made as a class project, not for production.
+
+- [docs/SKILL.md](docs/SKILL.md): the whole language on one page, for AI agents and people
+- [examples/bank.agc](examples/bank.agc): the demo, and
+  [bank_broken.agc](examples/bank_broken.agc), the same program with a bug that gets caught
+- [examples/libraries](examples/libraries): SQLite, curl, OpenSSL, JSON, Eigen and Boost
+
+agenC proves the source code. It trusts `unsafe` blocks, libraries, Clang, Z3
+and gcc, and it doesn't prove that programs finish.
 
 Build it on Ubuntu 24.04:
 
@@ -12,4 +19,7 @@ Build it on Ubuntu 24.04:
     cmake -S . -B build -G Ninja && ninja -C build
     tests/run.sh $PWD/build/agenc
 
-Then `build/agenc build tests/good/max.agc -o max`.
+Run the demo:
+
+    build/agenc build examples/bank.agc -o bank && ./bank
+    build/agenc check examples/bank_broken.agc

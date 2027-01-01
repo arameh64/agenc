@@ -14,4 +14,5 @@ one() {
 }
 export -f one
 printf '%s\n' good/*.agc bad/*.agc | xargs -P4 -I{} bash -c 'one {}'; rc=$?
+want=$("$AGENC" check ../examples/bank_broken.agc 2>&1 | grep -c 'error AG207'); "$AGENC" check ../examples/bank.agc 2>/dev/null && [[ $want -ge 1 ]] && echo 'ok   examples' || { echo 'FAIL examples'; rc=1; }
 rm -rf "$T"; exit $rc

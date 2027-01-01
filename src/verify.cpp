@@ -24,8 +24,9 @@ using namespace clang;
 namespace {
 
 struct Val {
-  enum K { Void, Int, Bool, Vec } k = Void;
+  enum K { Void, Int, Bool, Vec, Struct } k = Void;
   std::vector<z3::expr> e;  // Int/Bool: {value}; Vec: {elements, size}
+  std::vector<Val> f;       // Struct: one value per field, in order
 };
 struct State {
   std::map<const VarDecl*, Val> vars;
@@ -70,16 +71,25 @@ struct Mods : RecursiveASTVisitor<Mods> {
     auto* o = dyn_cast<CXXOperatorCallExpr>(strip(e));
     return o && o->getOperator() == OO_Subscript && base(o->getArg(0)) ? o : nullptr;
   }
+  // For `v`, `v.f`, `v[i]` and mixes of them: visits only the indexes.
+  bool readPath(const Expr* e) {
+    std::vector<const Expr*> idx;
+    for (e = strip(e);;) {
+      if (base(e)) break;
+      if (auto* m = dyn_cast<MemberExpr>(e); m && !m->isArrow() && isa<FieldDecl>(m->getMemberDecl())) e = strip(m->getBase());
+      else if (auto* o = dyn_cast<CXXOperatorCallExpr>(e); o && o->getOperator() == OO_Subscript) {
+        idx.push_back(o->getArg(1));
+        e = strip(o->getArg(0));
+      } else if (auto* ic = dyn_cast<ImplicitCastExpr>(e); ic && ic->getCastKind() == CK_NoOp) e = strip(ic->getSubExpr());
+      else return false;
+    }
+    for (auto* i : idx) TraverseStmt(const_cast<Expr*>(i));
+    return true;
+  }
   bool TraverseImplicitCastExpr(ImplicitCastExpr* c) {
     const Expr* s = strip(c->getSubExpr());
-    if (c->getCastKind() == CK_LValueToRValue) {
-      if (base(s)) return true;
-      if (auto* o = subscript(s)) return TraverseStmt(const_cast<Expr*>(o->getArg(1)));
-    }
-    if (c->getCastKind() == CK_NoOp && c->getType().isConstQualified()) {
-      if (base(s)) return true;
-      if (auto* o = subscript(s)) return TraverseStmt(const_cast<Expr*>(o->getArg(1)));
-    }
+    if (c->getCastKind() == CK_LValueToRValue && readPath(s)) return true;
+    if (c->getCastKind() == CK_NoOp && c->getType().isConstQualified() && readPath(s)) return true;
     return TraverseStmt(c->getSubExpr());
   }
   bool TraverseCXXOperatorCallExpr(CXXOperatorCallExpr* o) {
@@ -121,6 +131,8 @@ struct Verifier {
     return (int)ctx.getSourceManager().getPresumedLoc(ctx.getSourceManager().getExpansionLoc(l)).getLine();
   }
   std::string text(const Stmt* s) {
+    // Clauses are wrapped in bool(...) when lowered; don't show that.
+    if (auto* c = dyn_cast<CXXFunctionalCastExpr>(s); c && c->getType()->isBooleanType()) s = c->getSubExpr()->IgnoreImpCasts()->IgnoreParens();
     auto& sm = ctx.getSourceManager();
     auto r = CharSourceRange::getTokenRange(sm.getExpansionLoc(s->getBeginLoc()), sm.getExpansionLoc(s->getEndLoc()));
     std::string t = Lexer::getSourceText(r, sm, ctx.getLangOpts()).str(), o;
@@ -163,7 +175,26 @@ struct Verifier {
     if (!al || !al->isInStdNamespace() || al->getName() != "allocator") return {};
     return a[0].getAsType();
   }
-  bool supported(QualType t) { return isInt(t) || isBool(t) || vecElem(t); }
+  // A plain struct: public fields of supported types and nothing else.
+  const CXXRecordDecl* plain(QualType t) {
+    t = t.getNonReferenceType().getCanonicalType();
+    if (t.isVolatileQualified()) return nullptr;
+    auto* d = t->getAsCXXRecordDecl();
+    return d && plainDecl(d) ? d->getDefinition() : nullptr;
+  }
+  bool plainDecl(const CXXRecordDecl* d) {
+    d = d->getDefinition();
+    auto& sm = ctx.getSourceManager();
+    if (!d || !sm.isWrittenInMainFile(sm.getExpansionLoc(d->getLocation()))) return false;
+    if (d->isUnion() || d->isInvalidDecl() || d->getNumBases() || !d->isAggregate() || isa<ClassTemplateSpecializationDecl>(d) || d->getDescribedClassTemplate()) return false;
+    for (auto* m : d->decls()) {
+      if (m->isImplicit() || isa<EmptyDecl>(m)) continue;
+      auto* f = dyn_cast<FieldDecl>(m);
+      if (!f || f->isBitField() || f->isMutable() || f->getType()->isReferenceType() || f->getType().isConstQualified() || !supported(f->getType())) return false;
+    }
+    return true;
+  }
+  bool supported(QualType t) { return isInt(t) || isBool(t) || vecElem(t) || plain(t); }
   z3::expr lo(QualType t) {
     return t->isSignedIntegerType() ? -pow2(ctx.getIntWidth(t) - 1) : z.int_val(0);
   }
@@ -192,6 +223,11 @@ struct Verifier {
       st.facts.push_back(n >= 0 && n < pow2(61));
       return {Val::Vec, {a, n}};
     }
+    if (auto* d = plain(t)) {
+      Val v{Val::Struct, {}, {}};
+      for (auto* f : d->fields()) v.f.push_back(havoc(f->getType(), st, name + "." + f->getNameAsString()));
+      return v;
+    }
     return {};
   }
 
@@ -208,13 +244,15 @@ struct Verifier {
     if (r == z3::sat && ce) {
       auto m = s.get_model();
       std::map<std::string, std::string> vals;
-      auto show = [&](const VarDecl* v, const Val& x) {
-        if (!v->getIdentifier()) return;
-        std::string n = v->getNameAsString();
+      std::function<void(const std::string&, QualType, const Val&)> show = [&](const std::string& n, QualType t, const Val& x) {
+        if (x.k == Val::Struct) {
+          size_t i = 0;
+          for (auto* f : plain(t)->fields()) show(n + "." + f->getNameAsString(), f->getType(), x.f[i++]);
+        }
         if (x.k == Val::Int || x.k == Val::Bool) vals[n] = m.eval(x.e[0], true).to_string();
         if (x.k == Val::Vec) vals[n + ".size()"] = m.eval(x.e[1], true).to_string();
       };
-      for (auto& [v, x] : st.vars) show(v, x);
+      for (auto& [v, x] : st.vars) if (v->getIdentifier()) show(v->getNameAsString(), v->getType(), x);
       for (auto& [n, x] : vals) {
         std::string t = x;
         if (t.rfind("(- ", 0) == 0) t = "-" + t.substr(3, t.size() - 4);
@@ -259,6 +297,10 @@ struct Verifier {
     if (auto* x = dyn_cast<CXXBindTemporaryExpr>(e)) return pass(x->getSubExpr());
     if (auto* x = dyn_cast<ConstantExpr>(e)) return pass(x->getSubExpr());
     if (auto* x = dyn_cast<SubstNonTypeTemplateParmExpr>(e)) return pass(x->getReplacement());
+    if (auto* x = dyn_cast<CXXDefaultInitExpr>(e)) return ev(x->getExpr(), st);
+    if (auto* x = dyn_cast<ImplicitValueInitExpr>(e)) return zero(x->getType(), at);
+    if (auto* x = dyn_cast<InitListExpr>(e)) return initList(x, st);
+    if (auto* x = dyn_cast<MemberExpr>(e)) return fieldOf(x, ev(x->getBase(), st));
     if (auto* x = dyn_cast<CXXDefaultArgExpr>(e)) no(x->getUsedLocation(), "default arguments");
     if (auto* x = dyn_cast<IntegerLiteral>(e)) {
       llvm::SmallString<32> s;
@@ -284,14 +326,45 @@ struct Verifier {
       Val a = under(st, c, [&] { return ev(x->getTrueExpr(), st); });
       Val b = under(st, !c, [&] { return ev(x->getFalseExpr(), st); });
       if (a.k != b.k || a.k == Val::Void) no(at, "this `?:`");
-      for (size_t i = 0; i < a.e.size(); ++i) a.e[i] = z3::ite(c, a.e[i], b.e[i]);
-      return a;
+      return pick(c, a, b);
     }
     if (auto* x = dyn_cast<CXXConstructExpr>(e)) return construct(x, st, fx);
     if (auto* x = dyn_cast<CXXOperatorCallExpr>(e)) return opcall(x, st, fx);
     if (auto* x = dyn_cast<CXXMemberCallExpr>(e)) return member(x, st, fx);
     if (auto* x = dyn_cast<CallExpr>(e)) return call(x, st, fx);
     no(at, "`" + text(e) + "`");
+  }
+  Val pick(const z3::expr& c, Val a, const Val& b) {
+    for (size_t i = 0; i < a.e.size(); ++i) if (!z3::eq(a.e[i], b.e[i])) a.e[i] = z3::ite(c, a.e[i], b.e[i]);
+    for (size_t i = 0; i < a.f.size(); ++i) a.f[i] = pick(c, a.f[i], b.f[i]);
+    return a;
+  }
+  Val zero(QualType t, SourceLocation at) {
+    if (isInt(t)) return {Val::Int, {z.int_val(0)}};
+    if (isBool(t)) return {Val::Bool, {z.bool_val(false)}};
+    if (vecElem(t)) return {Val::Vec, {z3::const_array(z.int_sort(), z.int_val(0)), z.int_val(0)}};
+    no(at, "this empty initializer", "write out every value");
+  }
+  Val initList(const InitListExpr* x, State& st) {
+    if (auto* d = plain(x->getType())) {
+      Val v{Val::Struct, {}, {}};
+      for (auto* i : x->inits()) v.f.push_back(ev(i, st));
+      if (v.f.size() != (size_t)std::distance(d->field_begin(), d->field_end())) no(x->getBeginLoc(), "this initializer", "write out every value");
+      return v;
+    }
+    if (x->getNumInits() == 1 && (isInt(x->getType()) || isBool(x->getType()))) return ev(x->getInit(0), st);
+    if (x->getNumInits() == 0) return zero(x->getType(), x->getBeginLoc());
+    no(x->getBeginLoc(), "this initializer");
+  }
+  size_t fieldIndex(const MemberExpr* m) {
+    auto* f = dyn_cast<FieldDecl>(m->getMemberDecl());
+    if (!f || m->isArrow() || !plain(m->getBase()->getType())) no(m->getExprLoc(), "`" + text(m) + "`");
+    return f->getFieldIndex();
+  }
+  Val fieldOf(const MemberExpr* m, const Val& b) {
+    size_t i = fieldIndex(m);
+    if (b.k != Val::Struct || i >= b.f.size()) no(m->getExprLoc(), "`" + text(m) + "`");
+    return b.f[i];
   }
   Val constant(const llvm::APSInt& v) {
     llvm::SmallString<32> s;
@@ -305,7 +378,7 @@ struct Verifier {
     if (it != st.vars.end()) return it->second;
     if (v->getType().isConstQualified() && isInt(v->getType()) && v->getAnyInitializer() && v->hasConstantInitialization())
       if (auto* a = v->evaluateValue(); a && a->isInt()) return constant(a->getInt());
-    no(x->getExprLoc(), "using `" + text(x) + "` here", "safe code can only use integers, bools and std::vector of integers; globals must be constants");
+    no(x->getExprLoc(), "using `" + text(x) + "` here", "safe code can only use integers, bools, std::vector of integers and plain structs; globals must be constants");
   }
   Val cast_(const CastExpr* x, State& st, bool fx) {
     if (isa<CXXReinterpretCastExpr>(x) || isa<CXXConstCastExpr>(x)) no(x->getExprLoc(), "this cast");
@@ -333,23 +406,26 @@ struct Verifier {
       default: no(x->getExprLoc(), "`" + text(x) + "`");
     }
   }
-  const Expr* lhsBase(const Expr* l, const CXXOperatorCallExpr*& sub) {
-    l = strip(l);
-    sub = Mods::subscript(l);
-    return sub ? strip(sub->getArg(0)) : l;
-  }
-  // Writes val to `v` or `v[i]`.
+  // Writes val to a variable, a field or a vector element.
   void store(const Expr* l, Val val, State& st) {
-    const CXXOperatorCallExpr* sub;
-    const Expr* b = lhsBase(l, sub);
-    auto* v = Mods::base(b);
-    auto it = v ? st.vars.find(v) : st.vars.end();
-    if (it == st.vars.end()) no(l->getExprLoc(), "assigning to `" + text(l) + "`");
-    if (!sub) { it->second = val; return; }
-    if (it->second.k != Val::Vec) no(l->getExprLoc(), "assigning to `" + text(l) + "`");
-    auto i = index(sub, st);
-    it = st.vars.find(v);
-    it->second.e[0] = z3::store(it->second.e[0], i, val.e[0]);
+    l = strip(l);
+    if (auto* v = Mods::base(l)) {
+      auto it = st.vars.find(v);
+      if (it != st.vars.end() && it->second.k == val.k) { it->second = val; return; }
+    } else if (auto* m = dyn_cast<MemberExpr>(l)) {
+      Val b = ev(m->getBase(), st);
+      Val old = fieldOf(m, b);
+      if (old.k == val.k) { b.f[fieldIndex(m)] = val; store(m->getBase(), b, st); return; }
+    } else if (auto* o = dyn_cast<CXXOperatorCallExpr>(l); o && o->getOperator() == OO_Subscript) {
+      Val b = ev(o->getArg(0), st);
+      if (b.k == Val::Vec && val.k == Val::Int) {
+        auto i = index(o, st);
+        b.e[0] = z3::store(b.e[0], i, val.e[0]);
+        store(o->getArg(0), b, st);
+        return;
+      }
+    }
+    no(l->getExprLoc(), "assigning to `" + text(l) + "`");
   }
   z3::expr index(const CXXOperatorCallExpr* o, State& st) {
     Val v = ev(o->getArg(0), st), i = ev(o->getArg(1), st);
@@ -451,6 +527,10 @@ struct Verifier {
   Val construct(const CXXConstructExpr* x, State& st, bool fx) {
     auto el = vecElem(x->getType());
     auto* c = x->getConstructor();
+    if (!el && plain(x->getType()) && c->isCopyOrMoveConstructor()) {
+      effects = fx;
+      return ev(x->getArg(0), st);
+    }
     if (!el) no(x->getExprLoc(), "the type `" + x->getType().getAsString(ctx.getPrintingPolicy()) + "`");
     if (c->isCopyOrMoveConstructor() && x->getNumArgs() >= 1) {
       effects = fx;
@@ -490,7 +570,12 @@ struct Verifier {
       st.facts.push_back(inRange(r, *vecElem(x->getArg(0)->getType())));
       return {Val::Int, {r}};
     }
-    if (x->getOperator() == OO_Equal && vecElem(x->getArg(0)->getType()) && vecElem(x->getArg(1)->getType())) {
+    if (prints(x, st)) {
+      if (!fx || inClause) no(x->getExprLoc(), "printing inside a larger expression", "print in its own statement");
+      return {};
+    }
+    if (x->getOperator() == OO_Equal && ((vecElem(x->getArg(0)->getType()) && vecElem(x->getArg(1)->getType())) ||
+        (plain(x->getArg(0)->getType()) && ctx.hasSameUnqualifiedType(x->getArg(0)->getType(), x->getArg(1)->getType())))) {
       if (!fx) no(x->getExprLoc(), "`" + text(x) + "` inside a larger expression", "put the assignment in its own statement");
       effects = true;
       Val v = ev(x->getArg(1), st);
@@ -499,6 +584,27 @@ struct Verifier {
       return {};
     }
     no(x->getExprLoc(), "`" + text(x) + "`");
+  }
+  // `std::cout << ...` with text, integers and bools. The library is trusted.
+  bool prints(const Expr* e, State& st) {
+    auto* x = dyn_cast<CXXOperatorCallExpr>(strip(e));
+    if (!x) {
+      auto* v = Mods::base(e);
+      return v && v->isInStdNamespace() && (v->getName() == "cout" || v->getName() == "cerr");
+    }
+    auto* f = x->getDirectCallee();
+    if (x->getOperator() != OO_LessLess || !f || !f->isInStdNamespace()) {
+      auto* m = dyn_cast_or_null<CXXMethodDecl>(f);
+      if (x->getOperator() != OO_LessLess || !m || !m->getParent()->isInStdNamespace()) return false;
+    }
+    if (!prints(x->getArg(0), st)) return false;
+    const Expr* a = x->getArg(1)->IgnoreParenImpCasts();
+    if (isa<StringLiteral>(a)) return true;
+    if (auto* d = dyn_cast<DeclRefExpr>(a)) if (auto* g = dyn_cast<FunctionDecl>(d->getDecl()))
+      return g->isInStdNamespace() && g->getIdentifier() && g->getName() == "endl";
+    if (!isInt(x->getArg(1)->getType()) && !isBool(x->getArg(1)->getType())) no(a->getExprLoc(), "printing `" + text(a) + "`");
+    ev(x->getArg(1), st);
+    return true;
   }
   Val member(const CXXMemberCallExpr* x, State& st, bool fx) {
     const Expr* o = x->getImplicitObjectArgument();
@@ -529,9 +635,7 @@ struct Verifier {
         v.e[1] = v.e[1] - 1;
       } else
         v.e[1] = z.int_val(0);
-      auto* b = Mods::base(o);
-      if (!b || !st.vars.count(b)) no(x->getExprLoc(), "`" + text(x) + "`");
-      st.vars[b] = v;
+      store(o, v, st);
       return {};
     }
     no(x->getExprLoc(), "`std::vector::" + n + "`");
@@ -649,10 +753,7 @@ struct Verifier {
     for (auto& [v, x] : a.vars) {
       auto it = b.vars.find(v);
       if (it == b.vars.end() || it->second.k != x.k) continue;
-      Val m = x;
-      for (size_t i = 0; i < m.e.size(); ++i)
-        if (!z3::eq(x.e[i], it->second.e[i])) m.e[i] = z3::ite(s, x.e[i], it->second.e[i]);
-      r.vars[v] = m;
+      r.vars[v] = pick(s, x, it->second);
     }
     return r;
   }
@@ -745,7 +846,7 @@ struct Verifier {
       Val v;
       if (r->getRetValue() && !fn->getReturnType()->isVoidType()) {
         if (!supported(fn->getReturnType()) || fn->getReturnType()->isReferenceType())
-          no(r->getBeginLoc(), "this return type", "return an integer, a bool or a std::vector of integers by value");
+          no(r->getBeginLoc(), "this return type", "return an integer, a bool, a std::vector of integers or a plain struct by value");
         effects = true;
         v = ev(r->getRetValue(), st);
         effects = false;
@@ -812,7 +913,7 @@ struct Verifier {
     if (v->isStaticLocal() || v->getTLSKind()) no(v->getLocation(), "the static variable " + n);
     if (!supported(v->getType()))
       no(v->getLocation(), "the type of " + n + " (`" + v->getType().getAsString(ctx.getPrintingPolicy()) + "`)",
-         "safe code can use integers, bools and std::vector of integers so far");
+         "safe code can use integers, bools, std::vector of integers and plain structs");
     if (!v->getInit())
       no(v->getLocation(), "the uninitialized variable " + n, "give it a starting value");
     effects = true;
@@ -1069,7 +1170,8 @@ struct Verifier {
         continue;
       else if (auto* r = dyn_cast<CXXRecordDecl>(d)) {
         // Only the declaration of a type; safe code can't use it yet.
-        if (r->isCompleteDefinition()) refuse(d, "defining the type `" + r->getNameAsString() + "`", "define it in a C++ header and use it inside `unsafe { }`");
+        if (r->isCompleteDefinition() && !plainDecl(r))
+          refuse(d, "the type `" + r->getNameAsString() + "`", "use a plain struct whose fields are integers, bools, vectors of integers or other plain structs");
       } else if (isa<TemplateDecl>(d)) refuse(d, "this template", "put templates in a C++ header and use them inside `unsafe { }`");
       else refuse(d, "this declaration");
     }
